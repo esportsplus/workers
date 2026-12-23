@@ -355,6 +355,71 @@ describe('PriorityQueue', () => {
 });
 
 
+describe('PriorityQueue tie order', () => {
+    it('pops equal keys first-in first-out', () => {
+        let queue = new PriorityQueue(() => 0, undefined);
+
+        for (let i = 0; i < 6; i++) {
+            queue.add(task(i));
+        }
+
+        expect(drain(queue)).toEqual([0, 1, 2, 3, 4, 5]);
+    });
+
+    it('stays first-in first-out across interleaved adds, removals and a reprioritize', () => {
+        let queue = new PriorityQueue((meta, sign) => ((meta as number) % 3) * (sign as number), 1),
+            popped: unknown[] = [];
+
+        for (let i = 0; i < 12; i++) {
+            queue.add(task(i));
+
+            if (i % 4 === 3) {
+                popped.push(queue.next()?.meta);
+            }
+        }
+
+        queue.reprioritize(-1);
+        popped.push(...drain(queue));
+
+        expect(popped).toEqual([0, 3, 6, 2, 5, 8, 11, 1, 4, 7, 10, 9]);
+    });
+
+    it('matches a stable sort for random keys, adds, removals and reprioritizes', () => {
+        let model: { id: number; key: number }[] = [],
+            queue = new PriorityQueue((meta, factor) => ((meta as { key: number }).key * (factor as number)) % 7, 1),
+            factor = 1,
+            seed = 42,
+            random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+
+        for (let id = 0; id < 20_000; id++) {
+            let action = random(20);
+
+            if (action === 0) {
+                factor = 1 + random(6);
+                queue.reprioritize(factor);
+            }
+            else if (action < 12 || model.length === 0) {
+                let meta = { id, key: random(50) };
+
+                model.push(meta);
+                queue.add({ meta } as Task);
+            }
+            else {
+                let best = 0;
+
+                for (let i = 1; i < model.length; i++) {
+                    if ((model[i].key * factor) % 7 < (model[best].key * factor) % 7) {
+                        best = i;
+                    }
+                }
+
+                expect(queue.next()?.meta).toBe(model.splice(best, 1)[0]);
+            }
+        }
+    });
+});
+
+
 describe('priority() factory', () => {
     it('returns the compare/context identities tagged with kind priority', () => {
         let compare = (meta: number, ctx: number) => meta - ctx,

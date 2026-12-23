@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cores, spawn, workerPort } from '../src/platform/browser';
+import { cores, isLastAbortListener, spawn, workerPort } from '../src/platform/browser';
 
 
 describe('platform/browser', () => {
@@ -13,6 +13,18 @@ describe('platform/browser', () => {
             vi.stubGlobal('navigator', { hardwareConcurrency: 8 });
 
             expect(cores()).toBe(8);
+        });
+    });
+
+
+    describe('isLastAbortListener', () => {
+        it('is always false: browsers cannot list listeners', () => {
+            let listener = () => {},
+                signal = new AbortController().signal;
+
+            signal.addEventListener('abort', listener);
+
+            expect(isLastAbortListener(signal, listener)).toBe(false);
         });
     });
 

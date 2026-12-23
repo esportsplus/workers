@@ -3462,4 +3462,273 @@ describe('Pool', () => {
             await p.shutdown();
         });
     });
+
+
+    describe('tasks sharing an abort signal', () => {
+        it('uses one listener for consecutive tasks and removes it when the last one settles', async () => {
+            let p = createPool<{ work: (n: number) => number }>('test.js', { limit: 1 }),
+                { signal } = new AbortController(),
+                addSpy = vi.spyOn(signal, 'addEventListener'),
+                removeSpy = vi.spyOn(signal, 'removeEventListener'),
+                promises = [0, 1, 2].map((i) => p({ signal }).work(i)),
+                worker = mockWorkers[0];
+
+            expect(addSpy).toHaveBeenCalledTimes(1);
+
+            for (let i = 0; i < 3; i++) {
+                expect(removeSpy).not.toHaveBeenCalled();
+                simulateResult(worker, captureUuid(worker), i);
+            }
+
+            await expect(Promise.all(promises)).resolves.toEqual([0, 1, 2]);
+            expect(removeSpy).toHaveBeenCalledTimes(1);
+
+            await p.shutdown();
+        });
+
+        it('rejects every live task on abort and leaves settled ones alone', async () => {
+            let controller = new AbortController(),
+                p = createPool<{ work: (n: number) => number }>('test.js', { limit: 1 }),
+                blocker = p().work(-1),
+                promises = [0, 1, 2].map((i) => p({ signal: controller.signal }).work(i)),
+                worker = mockWorkers[0];
+
+            simulateResult(worker, captureUuid(worker), -1);
+            simulateResult(worker, captureUuid(worker), 0);
+            controller.abort();
+
+            await expect(blocker).resolves.toBe(-1);
+            await expect(promises[0]).resolves.toBe(0);
+            await expect(promises[1]).rejects.toThrow('task aborted');
+            await expect(promises[2]).rejects.toThrow('task aborted');
+
+            await p.shutdown();
+        });
+
+        it('aborts in registration order relative to listeners added between tasks', async () => {
+            let controller = new AbortController(),
+                p = createPool<{ work: () => number }>('test.js', { limit: 3 }),
+                busy: number[] = [],
+                observe = () => busy.push(p.stats().busy),
+                promises: Promise<unknown>[] = [];
+
+            for (let i = 0; i < 3; i++) {
+                promises.push(p({ signal: controller.signal }).work());
+                controller.signal.addEventListener('abort', observe.bind(null));
+            }
+
+            controller.abort();
+
+            expect(busy).toEqual([2, 1, 0]);
+            expect((await Promise.allSettled(promises)).every((result) => result.status === 'rejected')).toBe(true);
+
+            await p.shutdown();
+        });
+    });
+
+
+    describe('aborting running and queued tasks together', () => {
+        async function abortAll(shared: boolean, options: { idleTimeout?: number; limit: number }) {
+            let controller = new AbortController(),
+                p = createPool<{ work: (n: number) => number }>('test.js', options),
+                promises: Promise<unknown>[] = [];
+
+            for (let i = 0; i < 50; i++) {
+                promises.push(p({ signal: controller.signal }).work(i));
+
+                if (!shared) {
+                    // Keeps the next task from joining this one's listener, as in browsers
+                    controller.signal.addEventListener('abort', () => {});
+                }
+            }
+
+            let live = p().work(99),
+                started = mockWorkers.length;
+
+            controller.abort();
+
+            expect((await Promise.allSettled(promises)).every((result) =>
+                result.status === 'rejected' && result.reason.message === '@esportsplus/workers: task aborted'
+            )).toBe(true);
+            // One replacement worker, for the task that was not aborted
+            expect(mockWorkers.length).toBe(started + 1);
+            expect(p.stats()).toMatchObject({ busy: 1, queued: 0, workers: 1 });
+
+            let worker = mockWorkers[started];
+
+            expect(worker.postMessage).toHaveBeenCalledTimes(1);
+            simulateResult(worker, captureUuid(worker), 'live');
+            await expect(live).resolves.toBe('live');
+            await p.shutdown();
+        }
+
+        it('starts no worker for a task that is about to be aborted (one listener)', () => abortAll(true, { limit: 4 }));
+
+        it('starts no worker for a task that is about to be aborted (listener per task)', () => abortAll(false, { limit: 4 }));
+
+        it('starts no worker when nothing else is queued', async () => {
+            let controller = new AbortController(),
+                p = createPool<{ work: () => number }>('test.js', { limit: 2 }),
+                promises = Array.from({ length: 20 }, () => p({ signal: controller.signal }).work());
+
+            controller.abort();
+
+            expect((await Promise.allSettled(promises)).every((result) => result.status === 'rejected')).toBe(true);
+            expect(mockWorkers.length).toBe(2);
+            expect(p.stats()).toMatchObject({ busy: 0, queued: 0, workers: 0 });
+
+            // The pool recovers on the next call
+            let next = p().work();
+
+            simulateResult(mockWorkers[2], captureUuid(mockWorkers[2]), 1);
+            await expect(next).resolves.toBe(1);
+            await p.shutdown();
+        });
+    });
+
+
+    describe('tasks that cannot be started', () => {
+        it('a queued task that cannot be cloned does not stall the tasks behind it', async () => {
+            let p = createPool<{ work: (n: unknown) => number }>('test.js', { limit: 1 }),
+                worker = mockWorkers[0];
+
+            worker.postMessage.mockImplementation((payload: { args: unknown[] }) => { structuredClone(payload); });
+
+            let first = p().work(0),
+                // Enough of them to overflow the stack if each one recursed
+                broken = Array.from({ length: 20_000 }, () => p().work(() => {})),
+                last = p().work(1);
+
+            simulateResult(worker, captureUuid(worker), 'first');
+            await expect(first).resolves.toBe('first');
+
+            let results = await Promise.allSettled(broken);
+
+            expect(results.every((result) => result.status === 'rejected' && result.reason.name === 'DataCloneError')).toBe(true);
+            expect(p.stats()).toMatchObject({ busy: 1, queued: 0 });
+
+            simulateResult(worker, captureUuid(worker), 'last');
+            await expect(last).resolves.toBe('last');
+            await p.shutdown();
+        });
+
+        it('a throwing compare leaves no abort listener behind', async () => {
+            let p = createPool<{ work: () => number }>('test.js', {
+                    limit: 1,
+                    schedule: priority<unknown, null>({ compare: () => { throw new Error('compare failed'); }, context: null })
+                }),
+                { signal } = new AbortController(),
+                add = vi.spyOn(signal, 'addEventListener'),
+                blocker = p().work(),
+                remove = vi.spyOn(signal, 'removeEventListener');
+
+            expect(() => p({ signal }).work()).toThrow('compare failed');
+            expect(add).toHaveBeenCalledTimes(1);
+            expect(remove).toHaveBeenCalledTimes(1);
+            expect(remove.mock.calls[0][1]).toBe(add.mock.calls[0][1]);
+
+            simulateResult(mockWorkers[0], captureUuid(mockWorkers[0]), 1);
+            await blocker;
+            await p.shutdown();
+        });
+
+        it('a compare that throws while a retry is queued rejects that task', async () => {
+            vi.useFakeTimers();
+
+            let p = createPool<{ work: () => number }>('test.js', {
+                    limit: 1,
+                    retries: 1,
+                    retryDelay: 10,
+                    schedule: priority<unknown, null>({ compare: () => { throw new Error('compare failed'); }, context: null })
+                }),
+                retried = p().work(),
+                worker = mockWorkers[0];
+
+            simulateError(worker, captureUuid(worker), { message: 'first attempt' });
+
+            let blocker = p().work(),
+                rejection = expect(retried).rejects.toThrow('compare failed');
+
+            await vi.advanceTimersByTimeAsync(100);
+            await rejection;
+
+            simulateResult(worker, captureUuid(worker), 1);
+            await expect(blocker).resolves.toBe(1);
+            await p.shutdown();
+        });
+    });
+
+
+    describe('worker handoff', () => {
+        it('arms no idle timer while queued work keeps the worker busy', async () => {
+            vi.useFakeTimers();
+
+            let p = createPool<{ work: (n: number) => number }>('test.js', { idleTimeout: 1000, limit: 1 }),
+                promises = [0, 1].map((i) => p().work(i)),
+                worker = mockWorkers[0];
+
+            simulateResult(worker, captureUuid(worker), 0);
+
+            expect(vi.getTimerCount()).toBe(0);
+            expect(p.stats()).toMatchObject({ busy: 1, idle: 0, queued: 0, workers: 1 });
+
+            simulateResult(worker, captureUuid(worker), 1);
+
+            expect(vi.getTimerCount()).toBe(1);
+            await expect(Promise.all(promises)).resolves.toEqual([0, 1]);
+
+            await p.shutdown();
+        });
+
+        it('ignores a repeated completion for a task whose worker already moved on', async () => {
+            let p = createPool<{ work: (n: number) => number }>('test.js', { limit: 1 }),
+                promises = [0, 1].map((i) => p().work(i)),
+                worker = mockWorkers[0],
+                first = captureUuid(worker);
+
+            simulateResult(worker, first, 'first');
+            simulateResult(worker, first, 'repeat');
+
+            expect(p.stats()).toMatchObject({ busy: 1, completed: 1 });
+
+            simulateResult(worker, captureUuid(worker), 'second');
+
+            await expect(Promise.all(promises)).resolves.toEqual(['first', 'second']);
+
+            await p.shutdown();
+        });
+
+        it('shutdown releases retained tasks in dispatch order, not worker order', async () => {
+            let p = createPool<{ work: (n: number) => number }>('test.js', { limit: 3 }),
+                released: number[] = [];
+
+            for (let i = 0; i < 3; i++) {
+                void p().work(i);
+            }
+
+            // Workers are taken from the end of the idle list, so dispatch order is 2, 1, 0
+            mockWorkers.forEach((worker, i) => {
+                worker._emit('message', { retained: true, uuid: captureUuid(worker) });
+                worker.postMessage.mockImplementation(() => released.push(i));
+            });
+
+            let done = p.shutdown();
+
+            expect(released).toEqual([2, 1, 0]);
+
+            for (let worker of mockWorkers) {
+                simulateResult(worker, captureUuid(worker), null);
+            }
+
+            await done;
+        });
+
+        it('task proxies inspect as an anonymous function', () => {
+            let p = createPool('test.js', { limit: 1 });
+
+            expect(Object.getOwnPropertyDescriptor(p(), 'name')?.value).toBe('');
+
+            return p.shutdown();
+        });
+    });
 });

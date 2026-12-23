@@ -631,4 +631,65 @@ describe('collectTransferables', () => {
             expect(result).toContain(c);
         });
     });
+
+
+    describe('large and repeated structures', () => {
+        it('keeps deduplicating containers once there are many of them', () => {
+            let shared = { data: new ArrayBuffer(8) },
+                rows: unknown[] = [];
+
+            for (let i = 0; i < 50; i++) {
+                rows.push({ own: { id: i }, shared });
+            }
+
+            rows.push(rows);
+
+            expect(collectTransferables(rows)).toEqual([shared.data]);
+        });
+
+        it('collects many distinct buffers once each, in walk order', () => {
+            let buffers = Array.from({ length: 40 }, () => new ArrayBuffer(1)),
+                result = collectTransferables([...buffers, ...buffers]);
+
+            expect(result).toHaveLength(40);
+            expect(result.every((buffer, i) => buffer === buffers[i])).toBe(true);
+        });
+
+        it('finds transferables among and inside class instances of one type', () => {
+            class Row {
+                data: ArrayBuffer | null;
+
+                constructor(data: ArrayBuffer | null) {
+                    this.data = data;
+                }
+            }
+
+            let inner = new ArrayBuffer(8),
+                sibling = new ArrayBuffer(8);
+
+            expect(new Set(collectTransferables([new Row(null), sibling, new Row(inner), new Row(null)]))).toEqual(new Set([inner, sibling]));
+        });
+
+        it('detects a transferable subclass after a plain instance of its parent class chain', () => {
+            class Sub extends ArrayBuffer {}
+
+            let sub = new Sub(4);
+
+            expect(collectTransferables([new Date(), sub, new Date()])).toEqual([sub]);
+        });
+
+        it('reads each getter once, including on an object reachable twice', () => {
+            let reads = 0,
+                shared = {
+                    get value() {
+                        reads++;
+                        return 1;
+                    }
+                };
+
+            collectTransferables([{ a: shared, b: shared }, shared]);
+
+            expect(reads).toBe(1);
+        });
+    });
 });

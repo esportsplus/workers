@@ -14,14 +14,21 @@ const priority = <Meta, Ctx>(
 };
 
 
-// Binary MIN-heap of queued tasks keyed by a cached `priority` number (lower dispatches first). `add`/`next`
+// Binary MIN-heap of queued tasks keyed by a cached priority number (lower dispatches first). `add`/`next`
 // are O(log n); `reprioritize` recomputes every key against a new context and rebuilds bottom-up in O(n). It
 // exposes the same `add` / `next` / `length` surface as the FIFO queue so the pool consumes either shape
 // through one field. The pool skips aborted tasks at the dequeue site, so `next` returns the raw min.
+//
+// Keys live in their own array, parallel to `heap`, so sifting compares neighbouring numbers instead of
+// loading a task object per comparison. `orders` holds each task's position in the sequence of adds: a heap
+// is not stable by itself, and it makes equal keys pop first-in first-out.
 class PriorityQueue {
     private compare: Comparator<unknown, unknown>;
     private context: unknown;
     private heap: Task[] = [];
+    private keys: number[] = [];
+    private orders: number[] = [];
+    private sequence = 0;
 
 
     constructor(compare: Comparator<unknown, unknown>, context: unknown) {
@@ -45,85 +52,100 @@ class PriorityQueue {
         return key;
     }
 
-    private siftDown(start: number): void {
+    private siftDown(start: number, key: number, order: number, task: Task): void {
         let heap = this.heap,
             i = start,
-            n = heap.length;
+            keys = this.keys,
+            n = heap.length,
+            orders = this.orders,
+            parents = n >> 1;
 
-        for (;;) {
-            let left = (i << 1) + 1,
-                right = left + 1,
-                smallest = i;
+        while (i < parents) {
+            let child = (i << 1) + 1,
+                childKey = keys[child],
+                right = child + 1;
 
-            if (left < n && (heap[left].priority as number) < (heap[smallest].priority as number)) {
-                smallest = left;
+            if (right < n) {
+                let rightKey = keys[right];
+
+                if (rightKey < childKey || (rightKey === childKey && orders[right] < orders[child])) {
+                    child = right;
+                    childKey = rightKey;
+                }
             }
 
-            if (right < n && (heap[right].priority as number) < (heap[smallest].priority as number)) {
-                smallest = right;
-            }
-
-            if (smallest === i) {
+            if (childKey > key || (childKey === key && orders[child] > order)) {
                 break;
             }
 
-            this.swap(i, smallest);
-            i = smallest;
+            heap[i] = heap[child];
+            keys[i] = childKey;
+            orders[i] = orders[child];
+            i = child;
         }
-    }
 
-    private siftUp(start: number): void {
-        let heap = this.heap,
-            i = start;
-
-        while (i > 0) {
-            let parent = (i - 1) >> 1;
-
-            if ((heap[i].priority as number) >= (heap[parent].priority as number)) {
-                break;
-            }
-
-            this.swap(i, parent);
-            i = parent;
-        }
-    }
-
-    private swap(a: number, b: number): void {
-        let heap = this.heap,
-            t = heap[a];
-
-        heap[a] = heap[b];
-        heap[b] = t;
+        heap[i] = task;
+        keys[i] = key;
+        orders[i] = order;
     }
 
 
     add(task: Task): void {
-        task.priority = this.priorityOf(task.meta);
-        this.heap.push(task);
-        this.siftUp(this.heap.length - 1);
+        let key = this.priorityOf(task.meta),
+            heap = this.heap,
+            i = heap.length,
+            keys = this.keys,
+            order = this.sequence++,
+            orders = this.orders;
+
+        heap.push(task);
+        keys.push(key);
+        orders.push(order);
+
+        while (i > 0) {
+            let parent = (i - 1) >> 1;
+
+            // An equal parent was added earlier, so it stays ahead
+            if (key >= keys[parent]) {
+                break;
+            }
+
+            heap[i] = heap[parent];
+            keys[i] = keys[parent];
+            orders[i] = orders[parent];
+            i = parent;
+        }
+
+        heap[i] = task;
+        keys[i] = key;
+        orders[i] = order;
     }
 
     next(): Task | undefined {
-        let heap = this.heap,
-            n = heap.length;
+        let heap = this.heap;
 
-        if (n === 0) {
+        if (heap.length === 0) {
             return undefined;
         }
 
-        let root = heap[0],
-            last = heap.pop() as Task;
+        let key = this.keys.pop() as number,
+            last = heap.pop() as Task,
+            order = this.orders.pop() as number;
 
-        if (n > 1) {
-            heap[0] = last;
-            this.siftDown(0);
+        if (heap.length === 0) {
+            return last;
         }
+
+        let root = heap[0];
+
+        this.siftDown(0, key, order, last);
 
         return root;
     }
 
     reprioritize(context: unknown): void {
         let heap = this.heap,
+            keys = this.keys,
             n = heap.length,
             previous = this.context,
             scratch = new Array<number>(n);
@@ -141,11 +163,11 @@ class PriorityQueue {
         }
 
         for (let i = 0; i < n; i++) {
-            heap[i].priority = scratch[i];
+            keys[i] = scratch[i];
         }
 
         for (let i = (n >> 1) - 1; i >= 0; i--) {
-            this.siftDown(i);
+            this.siftDown(i, keys[i], this.orders[i], heap[i]);
         }
     }
 }
