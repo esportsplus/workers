@@ -25,6 +25,7 @@ function isAllPrimitive(arr: unknown[]): boolean {
     return true;
 }
 
+// oxlint-disable-next-line standards/no-object-parameters -- narrows any object to the transferable it is
 function isTransferable(v: object): boolean {
     return v instanceof ArrayBuffer ||
         v instanceof MessagePort ||
@@ -87,7 +88,7 @@ function collectTransferables(value: unknown): Transferable[] {
 
         if (Array.isArray(current)) {
             for (let i = 0, n = current.length; i < n; i++) {
-                let child = current[i];
+                let child = current[i] as unknown;
 
                 if (child && typeof child === 'object' && !ArrayBuffer.isView(child)) {
                     if (isTransferable(child)) {

@@ -4,5 +4,12 @@
             "node"
         ]
     },
-    "extends": "@esportsplus/typescript/tsconfig.package.dev.json"
+    "extends": "@esportsplus/typescript/tsconfig.package.dev.json",
+    "tsc-guard": {
+        "deadcode": {
+            "ignore": [
+                "src/platform/browser.ts"
+            ]
+        }
+    }
 }

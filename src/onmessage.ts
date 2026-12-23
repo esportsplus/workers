@@ -3,6 +3,17 @@ import { collectTransferables } from './transfer';
 import { Actions, WorkerContext, WorkerPort } from './types';
 
 
+// What the pool sends: a task (`path`), or a request to clean up a retained one (`release`)
+type Message = {
+    args: unknown[];
+    heartbeat?: boolean;
+    heartbeatInterval?: number;
+    path?: string;
+    release?: boolean;
+    uuid: number;
+};
+
+
 function adapter(): WorkerPort {
     if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
         return self as unknown as WorkerPort;
@@ -39,7 +50,7 @@ function flatten(obj: Actions, prefix: string, map: Map<string, (...args: unknow
 
 
 export default <E extends Record<string, unknown> = Record<string, unknown>>(actions: Actions) => {
-    let cleanups = new Map<number, () => void | unknown>(),
+    let cleanups = new Map<number, () => unknown>(),
         heartbeats = new Map<number, ReturnType<typeof setInterval>>(),
         map = flatten(actions, '', new Map()),
         worker = adapter();
@@ -54,7 +65,7 @@ export default <E extends Record<string, unknown> = Record<string, unknown>>(act
     }
 
     worker.onmessage = async (e) => {
-        let data = e.data;
+        let data = e.data as Message | undefined;
 
         if (!data || !data.uuid) {
             return;
@@ -114,7 +125,7 @@ export default <E extends Record<string, unknown> = Record<string, unknown>>(act
             return;
         }
 
-        let cleanup: (() => void | unknown) | undefined,
+        let cleanup: (() => unknown) | undefined,
             context: WorkerContext<E> = {
                 dispatch: (event, data) => {
                     worker.postMessage({ data, event, uuid }, collectTransferables(data));

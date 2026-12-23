@@ -104,7 +104,7 @@ type Task = {
 type WorkerContext<E extends Record<string, unknown> = Record<string, unknown>> = {
     dispatch: <K extends keyof E>(event: K, data: E[K]) => void;
     release: (result?: unknown) => void;
-    retain: (cleanup?: () => void | unknown) => void;
+    retain: (cleanup?: () => unknown) => void;
 };
 
 type WorkerLike = {
@@ -115,7 +115,7 @@ type WorkerLike = {
 };
 
 type WorkerPort = {
-    onmessage: ((e: MessageEvent) => void) | null;
+    onmessage: ((e: MessageEvent) => Promise<void> | void) | null;
     postMessage: (data: unknown, transfer?: Transferable[]) => void;
 };
 

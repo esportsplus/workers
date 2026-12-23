@@ -244,14 +244,14 @@ class Pool {
                     this.retry(task);
                 }
                 else {
-                    let err = data.error as Record<string, unknown>;
+                    let err = data.error as Record<string, unknown> | string;
 
                     this.clearAbort(task);
                     this.completed++;
                     this.failed++;
                     task.reject(typeof err === 'object'
                         ? Object.assign(new Error(err.message as string), { name: err.name ?? 'Error', stack: err.stack })
-                        : new Error(String(data.error)));
+                        : new Error(String(err)));
                 }
             }
             else {
