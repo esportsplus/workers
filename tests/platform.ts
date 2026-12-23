@@ -158,3 +158,35 @@ describe('NodeWorkerWrapper exit handling (B7)', () => {
         expect(errors).toHaveLength(0);
     });
 });
+
+
+describe('isLastAbortListener', () => {
+    let isLastAbortListener: typeof import('../src/platform/node').isLastAbortListener;
+
+    beforeEach(async () => {
+        vi.resetModules();
+        isLastAbortListener = (await import('../src/platform/node')).isLastAbortListener;
+    });
+
+
+    it('is true only while the listener is the last one registered', () => {
+        let listener = () => {},
+            other = () => {},
+            signal = new AbortController().signal;
+
+        expect(isLastAbortListener(signal, listener)).toBe(false);
+
+        signal.addEventListener('abort', listener, { once: true });
+        expect(isLastAbortListener(signal, listener)).toBe(true);
+
+        signal.addEventListener('abort', other);
+        expect(isLastAbortListener(signal, listener)).toBe(false);
+
+        signal.removeEventListener('abort', other);
+        expect(isLastAbortListener(signal, listener)).toBe(true);
+    });
+
+    it('is false for a signal that is not a native event target', () => {
+        expect(isLastAbortListener({ aborted: false } as AbortSignal, () => {})).toBe(false);
+    });
+});

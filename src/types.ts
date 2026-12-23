@@ -1,6 +1,14 @@
 import { TaskPromise } from './task';
 
 
+// Tasks sharing one abort listener, linked through `Task.groupNext` / `groupPrevious`. See `Pool.watch`.
+type AbortGroup = {
+    head: Task | undefined;
+    listener: () => void;
+    signal: AbortSignal;
+    tail: Task | undefined;
+};
+
 interface Actions {
     [key: PropertyKey]: Actions | ((...args: unknown[]) => unknown)
 };
@@ -78,14 +86,15 @@ type ScheduleOptions = {
 type Task = {
     aborted: boolean;
     attempts: number;
-    clearAbort?: () => void;
+    group: AbortGroup | undefined;
+    groupNext: Task | undefined;
+    groupPrevious: Task | undefined;
     maxRetries: number;
     maxRetryDelay: number;
-    meta?: unknown;
-    onAbort?: () => void;
+    meta: unknown;
+    // Position in the pool-wide dispatch sequence; orders running tasks at shutdown.
+    order: number;
     path: string;
-    // Cached priority key (compare(meta, context)) while the task sits in a priority queue; unused FIFO.
-    priority?: number;
     promise: TaskPromise<unknown, Record<string, unknown>>;
     queuedAt: number;
     reject: (reason: unknown) => void;
@@ -93,10 +102,12 @@ type Task = {
     resolve: (value: unknown) => void;
     retained: boolean;
     retryDelay: number;
-    signal?: AbortSignal;
-    startedAt?: number;
-    timeout?: number;
-    timeoutId?: ReturnType<typeof setTimeout>;
+    signal: AbortSignal | undefined;
+    // Worker currently running the task.
+    slot: WorkerSlot | undefined;
+    startedAt: number | undefined;
+    timeout: number | undefined;
+    timeoutId: ReturnType<typeof setTimeout> | undefined;
     uuid: number;
     values: unknown[];
 };
@@ -114,6 +125,15 @@ type WorkerLike = {
     terminate(): void;
 };
 
+// Everything the pool tracks about one worker.
+type WorkerSlot = {
+    completed: number;
+    heartbeatId: ReturnType<typeof setTimeout> | undefined;
+    idleId: ReturnType<typeof setTimeout> | undefined;
+    task: Task | undefined;
+    worker: WorkerLike;
+};
+
 type WorkerPort = {
     onmessage: ((e: MessageEvent) => void) | null;
     postMessage: (data: unknown, transfer?: Transferable[]) => void;
@@ -121,11 +141,12 @@ type WorkerPort = {
 
 
 export type {
+    AbortGroup,
     Actions,
     Comparator,
     InferWithEvents,
     PendingStore, PoolOptions, PoolStats, PriorityScheduler, ProxyTarget,
     ScheduleOptions,
     Task,
-    WorkerContext, WorkerLike, WorkerPort
+    WorkerContext, WorkerLike, WorkerPort, WorkerSlot
 };

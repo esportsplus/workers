@@ -160,7 +160,7 @@ let result = await workers({
 
 ## Priority Scheduling
 
-By default the pool dispatches **queued** tasks FIFO. Opt into priority ordering by building a scheduler with `priority()` and passing it as the `schedule` option. Queued tasks then dispatch in ascending `compare(meta, context)` order — lowest first. A task that goes straight to an idle worker is unaffected (no contention, nothing to order).
+By default the pool dispatches **queued** tasks FIFO. Opt into priority ordering by building a scheduler with `priority()` and passing it as the `schedule` option. Queued tasks then dispatch in ascending `compare(meta, context)` order — lowest first; equal results keep the order the tasks were queued in. A task that goes straight to an idle worker is unaffected (no contention, nothing to order).
 
 ```ts
 import { pool, priority } from '@esportsplus/workers';

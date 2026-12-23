@@ -1,14 +1,18 @@
-import { cores, spawn } from './platform/node';
+import { cores, isLastAbortListener, spawn } from './platform/node';
 import { PriorityQueue } from './schedule';
 import { TaskPromise } from './task';
 import { collectTransferables } from './transfer';
-import { Comparator, InferWithEvents, PendingStore, PoolOptions, PoolStats, PriorityScheduler, ProxyTarget, ScheduleOptions, Task, WorkerLike } from './types';
+import { AbortGroup, Comparator, InferWithEvents, PendingStore, PoolOptions, PoolStats, PriorityScheduler, ProxyTarget, ScheduleOptions, Task, WorkerSlot } from './types';
 import queue from '@esportsplus/queue';
 
 
 const DEFAULT_SHUTDOWN_TIMEOUT = 5000;
 
 const MAX_CONCURRENCY = (cores() - 1) || 1;
+
+
+// Returned, not assigned, so the function stays anonymous when a task proxy is inspected.
+const callable = (): unknown => () => {};
 
 
 function numeric(name: string, value: number, min: number, integer: boolean): number {
@@ -23,7 +27,9 @@ function numeric(name: string, value: number, min: number, integer: boolean): nu
 
 
 class Pool {
-    private available: WorkerLike[] = [];
+    private abortGroups = new Map<AbortSignal, AbortGroup>();
+    private available: WorkerSlot[] = [];
+    private busy = 0;
     private cleanup: (() => void) | null = null;
     private completed = 0;
     private defaultMaxRetryDelay: number;
@@ -33,12 +39,9 @@ class Pool {
     private failed = 0;
     private heartbeatInterval: number;
     private heartbeatTimeout: number;
-    private heartbeatTimers = new Map<WorkerLike, ReturnType<typeof setTimeout>>();
     private idleTimeout: number;
-    private idleTimers = new Map<WorkerLike, ReturnType<typeof setTimeout>>();
     private limit: number;
     private maxTasksPerWorker: number;
-    private pending = new Map<WorkerLike, Task>();
     private priorityQueue: PriorityQueue | null = null;
     private queue: PendingStore;
     private retried = 0;
@@ -46,13 +49,11 @@ class Pool {
     private sequence = 0;
     private shutdownPromise: Promise<void> | null = null;
     private shutdownTimeout: number;
-    private tasks = new Map<number, Task>();
-    private tasksPerWorker = new Map<WorkerLike, number>();
+    private slots = new Set<WorkerSlot>();
     private timedOut = 0;
     private totalRunTime = 0;
     private totalWaitTime = 0;
     private url: string;
-    private workers: WorkerLike[] = [];
 
 
     constructor(url: string, options?: PoolOptions) {
@@ -107,56 +108,193 @@ class Pool {
 
         // Only pre-warm workers if idle timeout is disabled
         if (!this.idleTimeout) {
-            while (this.workers.length < this.limit) {
+            while (this.slots.size < this.limit) {
                 this.available.push(this.createWorker());
             }
         }
     }
 
 
-    private acquire(): WorkerLike | undefined {
-        let worker = this.available.pop();
+    private abort(task: Task, error: Error) {
+        task.aborted = true;
 
-        if (worker) {
-            this.clearIdleTimer(worker);
-        }
-        else if (this.workers.length < this.limit) {
-            worker = this.createWorker();
+        let retryTimer = this.retryTimers.get(task);
+
+        if (retryTimer !== undefined) {
+            clearTimeout(retryTimer);
+            this.retryTimers.delete(task);
         }
 
-        return worker;
+        // If task is running, terminate its worker
+        if (task.slot) {
+            this.recycleWorker(task.slot, task, false);
+        }
+
+        task.reject(error);
+
+        // Eagerly drain aborted tasks from queue head when a worker is idle
+        this.processQueue();
+    }
+
+    private acquire(): WorkerSlot | undefined {
+        let slot = this.available.pop();
+
+        if (slot) {
+            this.clearIdleTimer(slot);
+        }
+        else if (this.slots.size < this.limit) {
+            slot = this.createWorker();
+        }
+
+        return slot;
     }
 
     private clearAbort(task: Task) {
-        task.clearAbort?.();
-        task.clearAbort = undefined;
+        let group = task.group;
+
+        if (!group) {
+            return;
+        }
+
+        let next = task.groupNext,
+            previous = task.groupPrevious;
+
+        if (next) {
+            next.groupPrevious = previous;
+        }
+        else {
+            group.tail = previous;
+        }
+
+        if (previous) {
+            previous.groupNext = next;
+        }
+        else {
+            group.head = next;
+        }
+
+        task.group = undefined;
+        task.groupNext = undefined;
+        task.groupPrevious = undefined;
+
+        if (!group.head) {
+            group.signal.removeEventListener('abort', group.listener);
+
+            if (this.abortGroups.get(group.signal) === group) {
+                this.abortGroups.delete(group.signal);
+            }
+        }
     }
 
-    private clearHeartbeatTimer(worker: WorkerLike) {
-        clearTimeout(this.heartbeatTimers.get(worker));
-        this.heartbeatTimers.delete(worker);
+    private clearHeartbeatTimer(slot: WorkerSlot) {
+        if (slot.heartbeatId !== undefined) {
+            clearTimeout(slot.heartbeatId);
+            slot.heartbeatId = undefined;
+        }
     }
 
-    private clearIdleTimer(worker: WorkerLike) {
-        clearTimeout(this.idleTimers.get(worker));
-        this.idleTimers.delete(worker);
+    private clearIdleTimer(slot: WorkerSlot) {
+        if (slot.idleId !== undefined) {
+            clearTimeout(slot.idleId);
+            slot.idleId = undefined;
+        }
     }
 
     private clearTaskTimeout(task: Task) {
-        clearTimeout(task.timeoutId);
-        task.timeoutId = undefined;
+        if (task.timeoutId !== undefined) {
+            clearTimeout(task.timeoutId);
+            task.timeoutId = undefined;
+        }
     }
 
-    private createWorker(): WorkerLike {
-        let worker = spawn(this.url);
+    private complete(slot: WorkerSlot, task: Task, data: Record<string, unknown>) {
+        let now: number | undefined = performance.now();
+
+        this.clearHeartbeatTimer(slot);
+        this.clearTaskTimeout(task);
+        this.detach(slot, task);
+
+        if (task.startedAt) {
+            this.totalRunTime += now - task.startedAt;
+        }
+
+        if (data.error) {
+            if (!task.releasing && !this.cleanup && task.attempts < task.maxRetries) {
+                this.retry(task);
+            }
+            else {
+                let err = data.error as Record<string, unknown>;
+
+                this.clearAbort(task);
+                this.completed++;
+                this.failed++;
+                task.reject(typeof err === 'object'
+                    ? Object.assign(new Error(err.message as string), { name: err.name ?? 'Error', stack: err.stack })
+                    : new Error(String(data.error)));
+            }
+        }
+        else {
+            this.clearAbort(task);
+            this.completed++;
+            task.resolve(data.result);
+        }
+
+        if (this.maxTasksPerWorker > 0 && ++slot.completed >= this.maxTasksPerWorker) {
+            this.replaceWorker(slot);
+
+            if (this.cleanup) {
+                if (this.busy === 0) {
+                    this.cleanup();
+                }
+
+                return;
+            }
+
+            slot = this.createWorker();
+
+            // Spawning takes long enough to count towards the next task's wait
+            now = undefined;
+        }
+
+        if (this.cleanup) {
+            this.markAvailable(slot);
+
+            if (this.busy === 0) {
+                this.cleanup();
+            }
+
+            return;
+        }
+
+        // Hand the worker straight to the next queued task: going through `available` would arm an idle
+        // timer only to clear it again.
+        let next = this.dequeue();
+
+        if (!next) {
+            this.markAvailable(slot);
+        }
+        else if (!this.dispatch(slot, next, now)) {
+            this.processQueue();
+        }
+    }
+
+    private createWorker(): WorkerSlot {
+        let worker = spawn(this.url),
+            slot: WorkerSlot = {
+                completed: 0,
+                heartbeatId: undefined,
+                idleId: undefined,
+                task: undefined,
+                worker
+            };
 
         worker.onerror = (e) => {
-            let task = this.pending.get(worker);
+            let task = slot.task;
 
-            this.replaceWorker(worker);
+            this.replaceWorker(slot);
 
             if (task) {
-                this.settle(worker, task);
+                this.settle(slot, task);
                 task.reject(
                     new Error(e.message ?? '@esportsplus/workers: worker error')
                 );
@@ -172,19 +310,20 @@ class Pool {
                 return;
             }
 
+            let task = slot.task;
+
             // Heartbeat response from worker — reset deadline timer only while a task is pending; a
             // heartbeat arriving after completion must not arm a timer that keeps the loop alive.
             if (data.heartbeat) {
-                if (this.pending.has(worker)) {
-                    this.startHeartbeatTimer(worker);
+                if (task) {
+                    this.startHeartbeatTimer(slot);
                 }
 
                 return;
             }
 
-            let task = this.tasks.get(data.uuid as number);
-
-            if (!task) {
+            // Late message of a task that already settled
+            if (!task || task.uuid !== data.uuid) {
                 return;
             }
 
@@ -202,123 +341,64 @@ class Pool {
 
             // Task retained — worker stays bound
             if (data.retained) {
-                if (task.retained) {
-                    return;
-                }
-
-                this.clearTaskTimeout(task);
-
-                // Heartbeat tracks worker liveness (orthogonal to task duration), so it must
-                // outlive retention; restart the deadline so a hung retained worker is still detected.
-                if (this.heartbeatInterval > 0 && this.heartbeatTimeout > 0) {
-                    this.startHeartbeatTimer(worker);
-                }
-                else {
-                    this.clearHeartbeatTimer(worker);
-                }
-
-                task.retained = true;
-                void task.promise.on('release', () => {
-                    if (task.releasing) {
-                        return;
-                    }
-
-                    task.releasing = true;
-                    worker.postMessage({ release: true, uuid: data.uuid });
-                });
+                this.retain(slot, task);
                 return;
             }
 
-            // Task completion
-            this.clearHeartbeatTimer(worker);
-            this.clearTaskTimeout(task);
-            this.pending.delete(worker);
-            this.tasks.delete(data.uuid as number);
-
-            if (task.startedAt) {
-                this.totalRunTime += performance.now() - task.startedAt;
-            }
-
-            if (data.error) {
-                if (!task.releasing && !this.cleanup && task.attempts < task.maxRetries) {
-                    this.retry(task);
-                }
-                else {
-                    let err = data.error as Record<string, unknown>;
-
-                    this.clearAbort(task);
-                    this.completed++;
-                    this.failed++;
-                    task.reject(typeof err === 'object'
-                        ? Object.assign(new Error(err.message as string), { name: err.name ?? 'Error', stack: err.stack })
-                        : new Error(String(data.error)));
-                }
-            }
-            else {
-                this.clearAbort(task);
-                this.completed++;
-                task.resolve(data.result);
-            }
-
-            if (this.maxTasksPerWorker > 0) {
-                let count = (this.tasksPerWorker.get(worker) ?? 0) + 1;
-
-                if (count >= this.maxTasksPerWorker) {
-                    this.replaceWorker(worker);
-
-                    if (!this.cleanup) {
-                        this.markAvailable(this.createWorker());
-                    }
-                }
-                else {
-                    this.tasksPerWorker.set(worker, count);
-                    this.markAvailable(worker);
-                }
-            }
-            else {
-                this.markAvailable(worker);
-            }
-
-            if (this.cleanup && this.pending.size === 0) {
-                this.cleanup();
-            }
-
-            this.processQueue();
+            this.complete(slot, task, data);
         };
 
-        if (this.maxTasksPerWorker > 0) {
-            this.tasksPerWorker.set(worker, 0);
-        }
+        this.slots.add(slot);
 
-        this.workers.push(worker);
-
-        return worker;
+        return slot;
     }
 
-    private dispatch(worker: WorkerLike, task: Task) {
-        if (task.aborted) {
-            this.markAvailable(worker);
-            this.processQueue();
-            return;
+    private dequeue(): Task | undefined {
+        let task = this.queue.next();
+
+        while (task) {
+            if (!task.aborted) {
+                if (!task.signal?.aborted) {
+                    return task;
+                }
+
+                // The signal is aborting right now and this task's listener has not run yet. Starting the task
+                // would only spawn a worker for that listener to kill.
+                task.aborted = true;
+                this.clearAbort(task);
+                task.reject(new Error('@esportsplus/workers: task aborted'));
+            }
+
+            task = this.queue.next();
         }
 
-        let now = performance.now();
+        return undefined;
+    }
 
-        this.clearIdleTimer(worker);
-        this.dispatched++;
-        this.pending.set(worker, task);
-        this.tasks.set(task.uuid, task);
+    private detach(slot: WorkerSlot, task: Task) {
+        slot.task = undefined;
+        task.slot = undefined;
+        this.busy--;
+    }
+
+    // False when the task could not be sent: it is rejected and the worker is available again, so the caller
+    // has to look for other queued work.
+    private dispatch(slot: WorkerSlot, task: Task, now = performance.now()): boolean {
+        this.busy++;
         this.totalWaitTime += now - task.queuedAt;
+        slot.task = task;
+        task.order = this.dispatched++;
+        task.slot = slot;
         task.startedAt = now;
 
         if (task.timeout && task.timeout > 0) {
             task.timeoutId = setTimeout(
                 () => {
-                    if (!this.pending.has(worker)) {
+                    if (!task.slot) {
                         return;
                     }
 
-                    this.recycleWorker(worker, task, true);
+                    this.recycleWorker(slot, task, true);
                     task.reject(new Error(`@esportsplus/workers: task timed out after ${task.timeout}ms`));
                     this.processQueue();
                 },
@@ -331,89 +411,107 @@ class Pool {
         if (this.heartbeatInterval > 0 && this.heartbeatTimeout > 0) {
             payload.heartbeat = true;
             payload.heartbeatInterval = this.heartbeatInterval;
-            this.startHeartbeatTimer(worker);
+            this.startHeartbeatTimer(slot);
         }
 
         try {
-            worker.postMessage(payload, collectTransferables(task.values));
+            slot.worker.postMessage(payload, collectTransferables(task.values));
         }
         catch (error) {
-            this.settle(worker, task);
-            this.markAvailable(worker);
+            this.settle(slot, task);
+            this.markAvailable(slot);
             task.reject(error);
+
+            return false;
         }
+
+        return true;
     }
 
-    private processQueue() {
-        if (this.cleanup || this.queue.length === 0) {
-            return;
-        }
-
-        // Mirrors the create-on-demand in schedule()/retry(): a crash can drop the pool to
-        // zero available workers with queued work, so self-heal rather than strand the task.
-        let worker = this.acquire();
-
-        if (!worker) {
-            return;
-        }
-
-        let task = this.queue.next();
-
-        while (task && task.aborted) {
-            task = this.queue.next();
-        }
-
-        if (!task) {
-            this.markAvailable(worker);
-            return;
-        }
-
-        this.dispatch(worker, task);
-    }
-
-    private markAvailable(worker: WorkerLike) {
-        this.available.push(worker);
+    private markAvailable(slot: WorkerSlot) {
+        this.available.push(slot);
 
         if (!this.idleTimeout) {
             return;
         }
 
-        this.idleTimers.set(
-            worker,
-            setTimeout(() => {
-                this.idleTimers.delete(worker);
-                this.replaceWorker(worker);
-            }, this.idleTimeout)
-        );
+        slot.idleId = setTimeout(() => {
+            slot.idleId = undefined;
+            this.replaceWorker(slot);
+        }, this.idleTimeout);
     }
 
-    private recycleWorker(worker: WorkerLike, task: Task, countTimeout: boolean) {
+    private processQueue() {
+        while (!this.cleanup && this.queue.length > 0) {
+            if (this.available.length === 0 && this.slots.size >= this.limit) {
+                return;
+            }
+
+            // Before acquiring a worker: when only aborted tasks are left there is nothing to spawn one for
+            let task = this.dequeue();
+
+            if (!task) {
+                return;
+            }
+
+            // Mirrors the create-on-demand in schedule()/retry(): a crash can drop the pool to
+            // zero available workers with queued work, so self-heal rather than strand the task.
+            if (this.start(task)) {
+                return;
+            }
+        }
+    }
+
+    private recycleWorker(slot: WorkerSlot, task: Task, countTimeout: boolean) {
         if (countTimeout) {
             this.timedOut++;
         }
 
-        this.replaceWorker(worker);
-        this.settle(worker, task);
+        this.replaceWorker(slot);
+        this.settle(slot, task);
     }
 
-    private replaceWorker(worker: WorkerLike) {
-        this.clearHeartbeatTimer(worker);
-        this.clearIdleTimer(worker);
-        this.tasksPerWorker.delete(worker);
+    private replaceWorker(slot: WorkerSlot) {
+        this.clearHeartbeatTimer(slot);
+        this.clearIdleTimer(slot);
+        this.slots.delete(slot);
 
-        let index = this.workers.indexOf(worker);
-
-        if (index !== -1) {
-            this.workers.splice(index, 1);
-        }
-
-        index = this.available.indexOf(worker);
+        let index = this.available.indexOf(slot);
 
         if (index !== -1) {
             this.available.splice(index, 1);
         }
 
-        worker.terminate();
+        slot.worker.terminate();
+    }
+
+    private retain(slot: WorkerSlot, task: Task) {
+        if (task.retained) {
+            return;
+        }
+
+        this.clearTaskTimeout(task);
+
+        // Heartbeat tracks worker liveness (orthogonal to task duration), so it must
+        // outlive retention; restart the deadline so a hung retained worker is still detected.
+        if (this.heartbeatInterval > 0 && this.heartbeatTimeout > 0) {
+            this.startHeartbeatTimer(slot);
+        }
+        else {
+            this.clearHeartbeatTimer(slot);
+        }
+
+        let uuid = task.uuid;
+
+        task.retained = true;
+        void task.promise.on('release', () => {
+            if (task.releasing) {
+                return;
+            }
+
+            task.releasing = true;
+            slot.worker.postMessage({ release: true, uuid });
+        });
     }
 
     private retry(task: Task) {
@@ -444,62 +542,101 @@ class Pool {
                 return;
             }
 
-            let worker = this.acquire();
-
-            if (worker) {
-                this.dispatch(worker, task);
+            try {
+                this.submit(task);
             }
-            else {
-                this.queue.add(task);
+            catch (error) {
+                // Nobody is calling: the promise is the only place to report to
+                task.reject(error);
             }
         }, delay));
     }
 
-    private settle(worker: WorkerLike, task: Task) {
-        this.clearHeartbeatTimer(worker);
+    // Running tasks in the order they were dispatched
+    private running(): Task[] {
+        let tasks: Task[] = [];
+
+        for (let slot of this.slots) {
+            if (slot.task) {
+                tasks.push(slot.task);
+            }
+        }
+
+        return tasks.sort((a, b) => a.order - b.order);
+    }
+
+    private settle(slot: WorkerSlot, task: Task) {
+        this.clearHeartbeatTimer(slot);
         this.clearTaskTimeout(task);
         this.clearAbort(task);
-        this.pending.delete(worker);
-        this.tasks.delete(task.uuid);
+        this.detach(slot, task);
 
-        if (this.cleanup && this.pending.size === 0) {
+        if (this.cleanup && this.busy === 0) {
             this.cleanup();
         }
     }
 
-    private startHeartbeatTimer(worker: WorkerLike) {
-        clearTimeout(this.heartbeatTimers.get(worker));
+    // Runs a task that just left the queue. False when it was rejected instead.
+    private start(task: Task): boolean {
+        let slot: WorkerSlot | undefined;
 
-        this.heartbeatTimers.set(
-            worker,
-            setTimeout(() => {
-                let task = this.pending.get(worker);
+        try {
+            slot = this.acquire();
+        }
+        catch (error) {
+            this.clearAbort(task);
+            task.reject(error);
+        }
 
-                this.heartbeatTimers.delete(worker);
+        return slot !== undefined && this.dispatch(slot, task);
+    }
 
-                if (!task) {
-                    return;
-                }
+    private startHeartbeatTimer(slot: WorkerSlot) {
+        clearTimeout(slot.heartbeatId);
 
-                this.recycleWorker(worker, task, true);
-                task.reject(new Error(`@esportsplus/workers: worker heartbeat timeout after ${this.heartbeatTimeout}ms`));
-                this.processQueue();
-            }, this.heartbeatTimeout)
-        );
+        slot.heartbeatId = setTimeout(() => {
+            let task = slot.task;
+
+            slot.heartbeatId = undefined;
+
+            if (!task) {
+                return;
+            }
+
+            this.recycleWorker(slot, task, true);
+            task.reject(new Error(`@esportsplus/workers: worker heartbeat timeout after ${this.heartbeatTimeout}ms`));
+            this.processQueue();
+        }, this.heartbeatTimeout);
+    }
+
+    // Hands a task to a free worker or queues it. Throws when neither works (the worker fails to spawn, the
+    // scheduler's `compare` throws); the task is then no longer attached to its signal.
+    private submit(task: Task) {
+        let slot: WorkerSlot | undefined;
+
+        try {
+            slot = this.acquire();
+
+            if (!slot) {
+                this.queue.add(task);
+                return;
+            }
+        }
+        catch (error) {
+            this.clearAbort(task);
+            throw error;
+        }
+
+        if (!this.dispatch(slot, task)) {
+            this.processQueue();
+        }
     }
 
     private teardownWorkers() {
-        for (let timer of this.heartbeatTimers.values()) {
-            clearTimeout(timer);
+        for (let slot of this.slots) {
+            this.clearHeartbeatTimer(slot);
+            this.clearIdleTimer(slot);
         }
-
-        this.heartbeatTimers.clear();
-
-        for (let timer of this.idleTimers.values()) {
-            clearTimeout(timer);
-        }
-
-        this.idleTimers.clear();
 
         for (let timer of this.retryTimers.values()) {
             clearTimeout(timer);
@@ -507,14 +644,62 @@ class Pool {
 
         this.retryTimers.clear();
 
-        for (let i = 0, n = this.workers.length; i < n; i++) {
-            this.workers[i].terminate();
+        for (let slot of this.slots) {
+            slot.worker.terminate();
         }
 
         this.available.length = 0;
-        this.tasksPerWorker.clear();
-        this.workers.length = 0;
-        this.tasks.clear();
+        this.slots.clear();
+    }
+
+    // Reject `task` when `signal` aborts. Adding or removing a listener walks the signal's whole listener list,
+    // so one listener per task makes N tasks on a shared signal cost O(N^2). Tasks therefore join the previous
+    // task's listener, but only while that listener is still the signal's last one: with anyone else's
+    // listener in between, joining would run this task's abort ahead of it.
+    private watch(task: Task, signal: AbortSignal) {
+        let group = this.abortGroups.get(signal);
+
+        if (!group || !isLastAbortListener(signal, group.listener)) {
+            let created: AbortGroup = {
+                head: undefined,
+                listener: () => {
+                    while (created.head) {
+                        let task = created.head;
+
+                        this.clearAbort(task);
+
+                        try {
+                            // Built here, one frame up: capturing the stack dominates the cost of an abort
+                            this.abort(task, new Error('@esportsplus/workers: task aborted'));
+                        }
+                        catch (error) {
+                            // Report without keeping the remaining tasks from aborting
+                            queueMicrotask(() => {
+                                throw error;
+                            });
+                        }
+                    }
+                },
+                signal,
+                tail: undefined
+            };
+
+            group = created;
+            this.abortGroups.set(signal, group);
+            signal.addEventListener('abort', group.listener, { once: true });
+        }
+
+        task.group = group;
+        task.groupPrevious = group.tail;
+
+        if (group.tail) {
+            group.tail.groupNext = task;
+        }
+        else {
+            group.head = task;
+        }
+
+        group.tail = task;
     }
 
 
@@ -545,9 +730,13 @@ class Pool {
             task: Task = {
                 aborted: false,
                 attempts: 0,
+                group: undefined,
+                groupNext: undefined,
+                groupPrevious: undefined,
                 maxRetries: options?.retries ?? this.defaultRetries,
                 maxRetryDelay: options?.maxRetryDelay ?? this.defaultMaxRetryDelay,
                 meta: options?.meta,
+                order: 0,
                 path,
                 promise: promise as TaskPromise<unknown, Record<string, unknown>>,
                 queuedAt: performance.now(),
@@ -557,7 +746,10 @@ class Pool {
                 retained: false,
                 retryDelay: options?.retryDelay ?? this.defaultRetryDelay,
                 signal: options?.signal,
+                slot: undefined,
+                startedAt: undefined,
                 timeout: options?.timeout,
+                timeoutId: undefined,
                 uuid: ++this.sequence,
                 values
             };
@@ -573,49 +765,10 @@ class Pool {
                 return promise;
             }
 
-            task.onAbort = () => {
-                task.aborted = true;
-
-                let retryTimer = this.retryTimers.get(task);
-
-                if (retryTimer !== undefined) {
-                    clearTimeout(retryTimer);
-                    this.retryTimers.delete(task);
-                }
-
-                // If task is pending (running), terminate worker and replace
-                for (let [worker, pendingTask] of this.pending) {
-                    if (pendingTask === task) {
-                        this.recycleWorker(worker, task, false);
-                        break;
-                    }
-                }
-
-                this.clearAbort(task);
-                task.reject(new Error('@esportsplus/workers: task aborted'));
-
-                // Eagerly drain aborted tasks from queue head when a worker is idle
-                this.processQueue();
-            };
-
-            let signal = task.signal,
-                onAbort = task.onAbort;
-
-            signal.addEventListener('abort', onAbort, { once: true });
-            task.clearAbort = () => {
-                signal.removeEventListener('abort', onAbort);
-                task.onAbort = undefined;
-            };
+            this.watch(task, task.signal);
         }
 
-        let worker = this.acquire();
-
-        if (worker) {
-            this.dispatch(worker, task);
-        }
-        else {
-            this.queue.add(task);
-        }
+        this.submit(task);
 
         return promise;
     }
@@ -641,14 +794,14 @@ class Pool {
             task = this.queue.next();
         }
 
-        for (let [worker, task] of this.pending) {
+        for (let task of this.running()) {
             if (task.retained && !task.releasing) {
                 task.releasing = true;
-                worker.postMessage({ release: true, uuid: task.uuid });
+                task.slot!.worker.postMessage({ release: true, uuid: task.uuid });
             }
         }
 
-        if (this.pending.size === 0) {
+        if (this.busy === 0) {
             this.cleanup = () => {};
             this.teardownWorkers();
 
@@ -677,15 +830,14 @@ class Pool {
 
                 settled = true;
 
-                for (let [worker, task] of this.pending) {
-                    this.clearHeartbeatTimer(worker);
+                for (let task of this.running()) {
+                    this.clearHeartbeatTimer(task.slot!);
                     this.clearTaskTimeout(task);
                     this.clearAbort(task);
-                    this.tasks.delete(task.uuid);
+                    this.detach(task.slot!, task);
                     task.reject(new Error(`@esportsplus/workers: shutdown forced after ${this.shutdownTimeout}ms timeout`));
                 }
 
-                this.pending.clear();
                 this.teardownWorkers();
                 resolve();
             }, this.shutdownTimeout);
@@ -696,14 +848,14 @@ class Pool {
         return {
             avgRunTime: this.completed > 0 ? this.totalRunTime / this.completed : 0,
             avgWaitTime: this.dispatched > 0 ? this.totalWaitTime / this.dispatched : 0,
-            busy: this.pending.size,
+            busy: this.busy,
             completed: this.completed,
             failed: this.failed,
             idle: this.available.length,
             queued: this.queue.length,
             retried: this.retried,
             timedOut: this.timedOut,
-            workers: this.workers.length
+            workers: this.slots.size
         };
     }
 }
@@ -735,10 +887,14 @@ export default <T extends Record<string, unknown>, E extends Record<string, Reco
             },
             set: () => true
         },
-        proxy = (options?: ScheduleOptions): InferWithEvents<T, E> => new Proxy(
-            Object.assign(() => {}, { options, path: '' }) as ProxyTarget<T>,
-            handler
-        ) as unknown as InferWithEvents<T, E>;
+        proxy = (options?: ScheduleOptions): InferWithEvents<T, E> => {
+            let target = callable() as ProxyTarget<T>;
+
+            target.options = options;
+            target.path = '';
+
+            return new Proxy(target, handler) as unknown as InferWithEvents<T, E>;
+        };
 
     return Object.assign(proxy, {
         // Update the priority scheduler's shared context and re-rank every queued task against it. No-op

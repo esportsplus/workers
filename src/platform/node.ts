@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { availableParallelism } from 'node:os';
 import { Worker, parentPort } from 'node:worker_threads';
 import { WorkerLike, WorkerPort } from '../types';
@@ -50,6 +51,16 @@ class NodeWorkerWrapper implements WorkerLike {
 
 const cores = (): number => availableParallelism();
 
+const isLastAbortListener = (signal: AbortSignal, listener: () => void): boolean => {
+    try {
+        return getEventListeners(signal, 'abort').at(-1) === listener;
+    }
+    catch {
+        // Not a native signal (polyfill, test double)
+        return false;
+    }
+};
+
 const spawn = (url: string): WorkerLike => new NodeWorkerWrapper(url);
 
 const workerPort = (): WorkerPort | null => {
@@ -72,4 +83,4 @@ const workerPort = (): WorkerPort | null => {
 };
 
 
-export { cores, spawn, workerPort };
+export { cores, isLastAbortListener, spawn, workerPort };
